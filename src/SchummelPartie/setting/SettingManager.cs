@@ -22,7 +22,12 @@ public static class SettingManager
         });
 
         var json = JsonConvert.SerializeObject(settingsToSave, Formatting.Indented);
-        File.WriteAllText(settingsFilePath, json);
+        // Write to a temporary file first so an interrupted save never leaves a truncated settings.json.
+        var temp = settingsFilePath + ".tmp";
+        File.WriteAllText(temp, json);
+        if (File.Exists(settingsFilePath))
+            File.Delete(settingsFilePath);
+        File.Move(temp, settingsFilePath);
     }
 
     public static void LoadSettings()

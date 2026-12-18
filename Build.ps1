@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory)]
-    [string]$GameDirectory
+    [string]$GameDirectory,
+    # Adds the developer self-test (src\PartyCameraFix\SelfTest.cs). Do not ship these builds.
+    [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
 $game = (Resolve-Path -LiteralPath $GameDirectory).Path
@@ -32,12 +34,13 @@ if ($LASTEXITCODE) { throw 'SchummelPartie build failed.' }
 
 $cameraReferences = @(
     "/r:$loader\MelonLoader.dll", "/r:$loader\0Harmony.dll", "/r:$modDll",
-    "/r:$managed\Assembly-CSharp.dll", "/r:$managed\UnityEngine.dll"
+    "/r:$managed\Assembly-CSharp.dll", "/r:$managed\UnityEngine.dll", "/r:$managed\Newtonsoft.Json.dll",
+    "/r:$userLibs\UrGUI.dll"
 )
-foreach ($module in 'CoreModule','InputLegacyModule','IMGUIModule','PhysicsModule','AIModule','TextRenderingModule') {
+foreach ($module in 'CoreModule','InputLegacyModule','IMGUIModule','PhysicsModule','AIModule','TextRenderingModule','ScreenCaptureModule') {
     $cameraReferences += "/r:$managed\UnityEngine.$module.dll"
 }
-$cameraFile = Join-Path $PSScriptRoot 'src\PartyCameraFix\PartyCameraFix.cs'
+$cameraFiles = (Get-ChildItem (Join-Path $PSScriptRoot 'src\PartyCameraFix') -Recurse -Filter '*.cs' -File | Where-Object { $SelfTest -or $_.Name -ne 'SelfTest.cs' }).FullName
 $cameraDll = Join-Path $output 'ZZ_PartyCameraFix.dll'
-dotnet $compiler /nologo /langversion:latest /target:library "/out:$cameraDll" $baseReferences $cameraReferences $cameraFile
+dotnet $compiler /nologo /langversion:latest /target:library "/out:$cameraDll" $baseReferences $cameraReferences $cameraFiles
 if ($LASTEXITCODE) { throw 'Companion mod build failed.' }

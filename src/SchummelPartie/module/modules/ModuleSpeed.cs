@@ -14,6 +14,8 @@ public class ModuleSpeed : Module
 
     public ModuleSpeed() : base("Speed", "Allows you to change your speed.")
     {
+        // Off by default: the overridden mover values feel slippery. Saved settings still win.
+        EnabledSetting.SetValue(false);
         MaxSpeed = new SettingSlider(Name, "Max Speed", 5, 30, 15);
         Acceleration = new SettingSlider(Name, "Acceleration", 1, 30, 15);
         Deceleration = new SettingSlider(Name, "Deceleration", 1, 30, 15);

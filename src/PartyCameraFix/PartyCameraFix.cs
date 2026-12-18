@@ -2,9 +2,9 @@ using UnityEngine;
 using MelonLoader;
 using SchummelPartie.module;
 using SchummelPartie.module.modules;
-[assembly: MelonInfo(typeof(PartyCameraFix), "Party Camera Fix", "1.0.0", "Local")]
+[assembly: MelonInfo(typeof(PartyCameraFix), "Party Camera Fix", "1.1.0", "Local")]
 [assembly: MelonGame("Rebuilt Games", "Pummel Party")]
-public class PartyCameraFix : MelonMod {
+public partial class PartyCameraFix : MelonMod {
     Camera cam;
     Vector3 pos, original;
     Quaternion rot, originalRot;
@@ -23,6 +23,10 @@ public class PartyCameraFix : MelonMod {
         Restore();
         Camera.onPreCull -= Before;
         Camera.onPostRender -= After;
+        if(state!=null) PersistNow();
+    }
+    public override void OnApplicationQuit() {
+        if(state!=null) PersistNow();
     }
     [HarmonyLib.HarmonyPatch(typeof(ModuleFinder), "OnGUI")]
     public static class FinderGuard {
@@ -47,12 +51,13 @@ public class PartyCameraFix : MelonMod {
         c.transform.SetPositionAndRotation(pos,rot);
     }
     void After(Camera c) { if (cam==c) Restore(); }
-    void Note(string s) {
-        status=s; until=Time.unscaledTime+4;
-        LoggerInstance.Msg(s);
-    }
     public override void OnUpdate() {
         Restore();
+        EnsureState();
+        UpdatePending();
+        UpdatePractice();
+        PersistIfChanged();
+        SelfTestUpdate();
         if(!unlockChecked && UnlocksManager.Instance) {
             unlockChecked=true;
             string request=System.IO.Path.Combine("UserData","unlock-cosmetics.request");
@@ -87,9 +92,9 @@ public class PartyCameraFix : MelonMod {
                 foreach(Camera c in Camera.allCameras)
                     if(c.targetTexture==null && !c.orthographic && (!cam || c.depth<cam.depth)) cam=c;
             }
-            if(!cam) { Note("No gameplay camera found"); return; }
+            if(!cam) { Note("No gameplay camera found",Feedback.Error); return; }
             pos=cam.transform.position; rot=cam.transform.rotation;
-            Note("Free camera on: "+cam.name);
+            Note("Free camera on: "+cam.name,Feedback.Success);
         }
         if(!cam) return;
         if(!cam.isActiveAndEnabled) { cam=null; return; }
@@ -97,6 +102,8 @@ public class PartyCameraFix : MelonMod {
         rot=Quaternion.AngleAxis(Axis(KeyCode.RightArrow,KeyCode.LeftArrow)*90*dt,Vector3.up)*rot*Quaternion.AngleAxis(Axis(KeyCode.DownArrow,KeyCode.UpArrow)*90*dt,Vector3.right);
         pos+= (rot*new Vector3(Axis(KeyCode.D,KeyCode.A),0,Axis(KeyCode.W,KeyCode.S))+Vector3.up*Axis(KeyCode.E,KeyCode.Q))*dt*(Input.GetKey(KeyCode.LeftShift)?30:8);
     }
+    // Implemented only in builds made with Build.ps1 -SelfTest.
+    partial void SelfTestUpdate();
     int Axis(KeyCode a,KeyCode b) {return (Input.GetKey(a)?1:0)-(Input.GetKey(b)?1:0);}
     bool panelOpen, cameraButton;
     int tab;
@@ -112,98 +119,161 @@ public class PartyCameraFix : MelonMod {
                 if(manager.IsCosmeticUnlocked(cosmetic)) count++;
             }
         }
-        Note("Unlocked "+count+" local cosmetics");
+        Note("Unlocked "+count+" local cosmetics",count>0?Feedback.Success:Feedback.Info);
     }
     int boardAction;
     BoardPlayer recipient;
     bool quietItems=true;
     string itemSearch="";
+
+    // The local player who may pick a dice result now: on their turn, or during the turn-order roll.
+    static BoardPlayer DicePlayer(GameBoardController board) {
+        var current=board.CurPlayer;
+        if(current && current.IsRollingDice) return current;
+        foreach(var p in board.BoardPlayers)
+            if(p && p.IsRollingDice && p.IsOwner && p.GamePlayer!=null && !p.GamePlayer.IsAI) return p;
+        return current;
+    }
+
+    // Why the dice buttons are unavailable, or null when the local player may pick a result now.
+    string DiceBlocker(BoardPlayer player) {
+        if(!player || player.GamePlayer==null) return "Waiting for a turn";
+        if(player.GamePlayer.IsAI) return "Bot's turn ("+player.GamePlayer.Name+"). Wait for your turn";
+        if(!player.IsOwner) return player.GamePlayer.Name+"'s turn. Wait for your turn";
+        if(!player.IsRollingDice) return "Wait for your dice";
+        return null;
+    }
+
     void DrawBoard() {
         if(GUILayout.Button("Toggle free camera")) cameraButton=true;
         GUILayout.BeginHorizontal();
-        if(GUILayout.Button("15 FPS")) Application.targetFrameRate=15;
-        if(GUILayout.Button("Restore FPS")) Application.targetFrameRate=originalFps;
+        if(GUILayout.Button("15 FPS")) {Application.targetFrameRate=15; Note("Frame rate limited to 15 FPS",Feedback.Success);}
+        if(GUILayout.Button("Restore FPS")) {Application.targetFrameRate=originalFps; Note("Frame rate restored",Feedback.Success);}
         GUILayout.EndHorizontal();
         var board=GameManager.Board;
         if(!board || !board.IsInitialized) {
             boardAction=0;
             recipient=null;
-            GUILayout.Label("Start a board match to use these controls.");
+            Reason("Start a board match to use these controls.");
             return;
         }
+        if(GameManager.partyGameMode==PartyGameMode.MinigamesOnly) {Reason("This is a Minigames Only match. Board controls apply to board matches."); return;}
         var player=board.CurPlayer;
-        GUILayout.Label("Choose dice result");
-        GUI.enabled=player && player.IsRollingDice && player.IsOwner && !player.GamePlayer.IsAI;
+        bool host=ZP.Net.NetSystem.IsServer;
+        GUILayout.Label(player && player.GamePlayer!=null ? "Current turn: "+player.GamePlayer.Name+(player.GamePlayer.IsAI?" (bot)":"") : "Waiting for a turn",panelHint);
+        GUILayout.Label("Choose dice result",panelHint);
+        var roller=DicePlayer(board);
+        string diceBlocked=DiceBlocker(roller);
+        bool old=GUI.enabled;
+        GUI.enabled=old && diceBlocked==null;
         for(int row=0;row<2;row++) {
             GUILayout.BeginHorizontal();
             for(int col=1;col<=5;col++) {
                 int value=row*5+col;
-                if(GUILayout.Button(value.ToString())) {board.QueueAction(new ActionHitDice(player.GamePlayer.GlobalID,(byte)value)); player.IsRollingDice=false; Note("Queued dice result "+value);}
+                if(GUILayout.Button(value.ToString()) && diceBlocked==null) QueueDice(board,roller,value);
             }
             GUILayout.EndHorizontal();
         }
-        GUI.enabled=true;
-        if(!ZP.Net.NetSystem.IsServer) { GUILayout.Label("Items, keys and teleport require hosting."); return; }
+        GUI.enabled=old;
+        if(diceBlocked!=null) Reason("Dice: "+diceBlocked);
+        string hostBlocked=host ? null : "Host only";
         GUILayout.BeginHorizontal();
-        if(GUILayout.Button("Slow motion")) Time.timeScale=0.5f;
-        if(GUILayout.Button("Normal speed")) Time.timeScale=1f;
-        if(GUILayout.Button("Fast motion")) Time.timeScale=2f;
+        bool wasEnabled=GUI.enabled;
+        GUI.enabled=wasEnabled && host;
+        if(GUILayout.Button("Slow motion") && host) {Time.timeScale=0.5f; Note("Game speed 0.5x",Feedback.Success);}
+        if(GUILayout.Button("Normal speed") && host) {Time.timeScale=1f; Note("Game speed 1x",Feedback.Success);}
+        if(GUILayout.Button("Fast motion") && host) {Time.timeScale=2f; Note("Game speed 2x",Feedback.Success);}
         GUILayout.EndHorizontal();
-        GUILayout.Label(player ? "Current turn: "+player.GamePlayer.Name : "Waiting for a turn");
         GUILayout.BeginHorizontal();
-        if(GUILayout.Button("+1 key each")) foreach(var p in board.BoardPlayers) if(p) p.GiveGold(1,true);
-        if(GUILayout.Button("-1 key each")) foreach(var p in board.BoardPlayers) if(p && p.Gold>0) p.RemoveGold(1,false,false);
+        if(GUILayout.Button("+1 key each") && host) KeysForEveryone(board,1);
+        if(GUILayout.Button("-1 key each") && host) KeysForEveryone(board,-1);
         GUILayout.EndHorizontal();
-        GUILayout.Label("Choose a recipient for keys and items");
-        foreach(var candidate in board.BoardPlayers) {
-            if(candidate && GUILayout.Toggle(recipient==candidate,candidate.GamePlayer.Name,"Button"))
-                recipient=candidate;
-        }
-        if(recipient && !System.Linq.Enumerable.Contains(board.BoardPlayers,recipient)) recipient=null;
-        GUILayout.Label(recipient ? "Giving to "+recipient.GamePlayer.Name : "Select a player above");
-        quietItems=GUILayout.Toggle(quietItems,"Hide item pickup animation");
-        if(recipient && GUILayout.Button("Give selected player 1 key")) recipient.GiveGold(1,true);
-        if(recipient && GUILayout.Button("Give selected player 5 keys + random item")) {
-            recipient.GiveGold(5,true);
-            var item=GameManager.ItemList.GetRandomItem(recipient,false);
-            if(item!=null) recipient.GiveItem(item.itemIndex,!quietItems,Vector3.zero);
-        }
-        if(player && GUILayout.Button("Teleport current player")) {boardAction=1; panelOpen=false; Note("Click a board tile to teleport the current player");}
-        if(GUILayout.Button("Spawn a key on a tile")) {boardAction=2; panelOpen=false; Note("Click a board tile to spawn a key");}
-        GUILayout.Label("Search items to give to the selected player");
-        itemSearch=GUILayout.TextField(itemSearch);
-        var list=GameManager.ItemList;
-        if(recipient && list!=null)
-            foreach(var item in list.items) {
-                if(item==null || !list.IsItemActive(item.itemIndex)) continue;
-                string name=System.Text.RegularExpressions.Regex.Replace(item.enumReference.ToString(),"([a-z])([A-Z])","$1 $2");
-                if(name.IndexOf(itemSearch,System.StringComparison.OrdinalIgnoreCase)<0 && (item.itemNameToken??"").IndexOf(itemSearch,System.StringComparison.OrdinalIgnoreCase)<0) continue;
-                if(GUILayout.Button(name)) Note(recipient.GiveItem(item.itemIndex,!quietItems,Vector3.zero) ? "Added "+name+" to "+recipient.GamePlayer.Name : "Could not add "+name);
-            }
+        GUI.enabled=wasEnabled;
+        if(!host) Reason("Game speed and keys: Host only");
+        string teleportBlocked=hostBlocked ?? (!player ? "Waiting for a turn" : null);
+        if(Act(boardAction==1?"Click a board tile... (click to cancel)":"Teleport current player",teleportBlocked)) ToggleBoardAction(1,"Click a board tile to teleport "+(player?player.GamePlayer.Name:"the current player"));
+        string keyBlocked=hostBlocked ?? (!GameManager.KeyController ? "This board has no key controller" : null);
+        if(Act(boardAction==2?"Click a board tile... (click to cancel)":"Spawn a key on a tile",keyBlocked)) ToggleBoardAction(2,"Click a board tile to spawn a key");
+        GUILayout.Label("Give items and keys to any player from the Items tab.",panelHint);
     }
+
+    BoardPlayer tileRecipient;
+    GameBoardController tileBoard;
+    void ToggleBoardAction(int action,string prompt) {
+        if(boardAction==action) {boardAction=0; Note("Tile selection cancelled"); return;}
+        tileBoard=GameManager.Board;
+        tileRecipient=action==1 && tileBoard ? tileBoard.CurPlayer : null;
+        boardAction=action; panelOpen=false; Note(prompt);
+    }
+
+    // Queue ActionHitDice through the board controller. Calling BoardPlayer.HitDice directly leaves the turn stuck.
+    void QueueDice(GameBoardController board,BoardPlayer player,int value) {
+        int sequence=diceSequence;
+        board.QueueAction(new ActionHitDice(player.GamePlayer.GlobalID,(byte)value));
+        player.IsRollingDice=false;
+        string name=player.GamePlayer.Name;
+        Confirm("Dice result "+value+" queued...",
+            ()=>diceSequence!=sequence && lastDicePlayer==player && lastDiceValue==value,
+            name+" rolled "+value,
+            "The game did not apply dice result "+value,6f);
+    }
+
+    void KeysForEveryone(GameBoardController board,int amount) {
+        var before=new System.Collections.Generic.Dictionary<BoardPlayer,int>();
+        foreach(var p in board.BoardPlayers) {
+            if(!p || (amount<0 && p.Gold<=0)) continue;
+            before[p]=p.Gold;
+            if(amount>0) p.GiveGold(amount,true); else p.RemoveGold(-amount,false,false);
+        }
+        if(before.Count==0) {Note("Nobody had a key to remove",Feedback.Error); return;}
+        int count=before.Count;
+        System.Func<int> confirmed=()=>{
+            int ok=0;
+            foreach(var pair in before) if(pair.Key && (amount>0 ? pair.Key.Gold>pair.Value : pair.Key.Gold<pair.Value)) ok++;
+            return ok;
+        };
+        Confirm((amount>0?"Giving 1 key to ":"Removing 1 key from ")+count+" player"+(count==1?"":"s")+"...",
+            ()=>confirmed()==count,
+            (amount>0?"Gave 1 key to ":"Removed 1 key from ")+count+" player"+(count==1?"":"s"),
+            "Only some key counts changed. Check the scoreboard",8f);
+    }
+
     int originalFps;
     void ClickBoardTile() {
         var board=GameManager.Board;
         var input=Event.current;
         if(boardAction==0 || panelOpen || input.type!=EventType.MouseDown || input.button!=0 || new Rect(Screen.width-228,54,210,38).Contains(input.mousePosition)) return;
-        if(!board || !ZP.Net.NetSystem.IsServer || !Camera.main) {boardAction=0;return;}
+        var view=ScreenCamera();
+        if(!board || board!=tileBoard || !ZP.Net.NetSystem.IsServer || !view) {boardAction=0; Note("Tile selection cancelled: board not available",Feedback.Error); return;}
         Vector2 cursor=new Vector2(input.mousePosition.x,Screen.height-input.mousePosition.y);
         BoardNode nearest=null;
         float distance=90*90;
         foreach(var node in board.BoardNodes) {
             if(!node) continue;
-            var screen=Camera.main.WorldToScreenPoint(node.NodePosition);
+            var screen=view.WorldToScreenPoint(node.NodePosition);
             var separation=(cursor-new Vector2(screen.x,screen.y)).sqrMagnitude;
             if(screen.z>0 && separation<distance) {distance=separation;nearest=node;}
         }
-        if(!nearest) {Note("Click closer to a board tile");return;}
-        if(boardAction==1 && board.CurPlayer) {
-            board.DebugMovePlayer(board.CurPlayer.GamePlayer.GlobalID,nearest.NodeID,true);
-            Note("Teleport requested for "+board.CurPlayer.GamePlayer.Name);
-        }
-        if(boardAction==2 && GameManager.KeyController) {GameManager.KeyController.SpawnKeys(1,nearest,null);Note("Spawned one key");}
-        boardAction=0;
+        if(!nearest) {Note("Click closer to a board tile",Feedback.Error);return;}
+        ApplyBoardTile(board,nearest);
         input.Use();
+    }
+
+    void ApplyBoardTile(GameBoardController board,BoardNode target) {
+        if(boardAction==1 && tileRecipient && board.BoardPlayers.Contains(tileRecipient)) {
+            var player=tileRecipient;
+            board.DebugMovePlayer(player.GamePlayer.GlobalID,target.NodeID,true);
+            Confirm("Teleporting "+player.GamePlayer.Name+"...",()=>player && player.CurrentNode==target,
+                player.GamePlayer.Name+" teleported to tile "+target.NodeID,"Teleport to tile "+target.NodeID+" was not applied",4f);
+        }
+        else if(boardAction==1) Note("Teleport cancelled: selected player left the board",Feedback.Error);
+        if(boardAction==2 && GameManager.KeyController) {
+            var keys=GameManager.KeyController;
+            int before=keys.CurKeyID;
+            keys.SpawnKeys(1,target,null);
+            Confirm("Spawning a key...",()=>keys && keys.CurKeyID!=before,"Key spawned on tile "+target.NodeID,"No key was spawned",4f);
+        }
+        boardAction=0;
     }
     static bool horseProtection=true, tankAim=true, winterRoute=true;
     static bool IsLocalHuman(CharacterBase player) {
@@ -214,6 +284,7 @@ public class PartyCameraFix : MelonMod {
     public static class HorseDamage {
         public static bool Prefix(HorseFighterPlayer __instance, ref bool __result) {
             if(!horseProtection || !ZP.Net.NetSystem.IsServer || !IsLocalHuman(__instance)) return true;
+            horseBlocked++;
             __result=false;
             return false;
         }
@@ -234,57 +305,140 @@ public class PartyCameraFix : MelonMod {
                 best=offset.sqrMagnitude;
                 __1=offset.normalized;
             }
+            if(!float.IsPositiveInfinity(best)) tankAimed++;
         }
     }
 
+    // Live evidence for the support list: what the assists actually did in the current session.
+    static int horseBlocked, tankAimed;
+    float routeLength;
+
     static readonly System.Reflection.FieldInfo mazeKeys=HarmonyLib.AccessTools.Field(typeof(WinterMazeController),"mazeKeys");
+    static readonly System.Reflection.FieldInfo mazeSurface=HarmonyLib.AccessTools.Field(typeof(WinterMazeController),"navMeshSurface");
+    string routeDiagnostic="";
     float nextPath;
     Vector3[] route;
     void DrawWinterRoute() {
         var maze=GameManager.Minigame as WinterMazeController;
         if(!winterRoute || !maze || !maze.Playable) {route=null;nextPath=0;return;}
-        if(Event.current.type!=EventType.Repaint || !Camera.main) return;
+        if(Event.current.type!=EventType.Repaint) return;
         if(Time.unscaledTime>=nextPath) {
             nextPath=Time.unscaledTime+0.5f;
             route=null;
             var local=maze.players==null ? null : maze.players.Find(IsLocalHuman);
             var keys=mazeKeys==null ? null : mazeKeys.GetValue(maze) as WinterMazeKey[,];
-            if(!local || keys==null) return;
+            if(!local || keys==null) {routeDiagnostic=!local?"no local player":"no key grid"; return;}
+            // Path with the maze's own navmesh agent type, from points snapped onto the navmesh
+            // (keys float above the floor, so their raw positions are not on the mesh).
+            var surface=mazeSurface==null ? null : mazeSurface.GetValue(maze) as UnityEngine.AI.NavMeshSurface;
+            var filter=new UnityEngine.AI.NavMeshQueryFilter{agentTypeID=surface?surface.agentTypeID:0,areaMask=UnityEngine.AI.NavMesh.AllAreas};
+            UnityEngine.AI.NavMeshHit hit;
+            if(!UnityEngine.AI.NavMesh.SamplePosition(local.transform.position,out hit,3f,filter)) {routeDiagnostic="player is off the navmesh"; return;}
+            Vector3 start=hit.position;
             float best=float.PositiveInfinity;
+            int candidates=0, unreachable=0;
             var path=new UnityEngine.AI.NavMeshPath();
             foreach(var key in keys) {
-                if(!key || !key.gameObject.activeInHierarchy || !UnityEngine.AI.NavMesh.CalculatePath(local.transform.position,key.transform.position,UnityEngine.AI.NavMesh.AllAreas,path) || path.status!=UnityEngine.AI.NavMeshPathStatus.PathComplete) continue;
+                if(!key || !key.gameObject.activeInHierarchy || !key.IsCollectable) continue;
+                candidates++;
+                // Keys on top of hedge walls must not snap to the corridor floor beside the wall.
+                var keyPosition=key.transform.position;
+                if(!UnityEngine.AI.NavMesh.SamplePosition(keyPosition,out hit,2f,filter)
+                    || new Vector2(hit.position.x-keyPosition.x,hit.position.z-keyPosition.z).sqrMagnitude>0.8f*0.8f
+                    || !UnityEngine.AI.NavMesh.CalculatePath(start,hit.position,filter,path)
+                    || path.status!=UnityEngine.AI.NavMeshPathStatus.PathComplete) {unreachable++; continue;}
                 var corners=path.corners;
                 float length=0;
                 for(int i=1;i<corners.Length;i++) length+=Vector3.Distance(corners[i-1],corners[i]);
-                if(corners.Length>1 && length<best) {best=length;route=corners;}
+                if(corners.Length>1 && length>0.3f && length<best) {best=length;route=corners;}
             }
+            routeLength=route==null ? 0 : best;
+            routeDiagnostic=candidates+" keys, "+unreachable+" unreachable, agent type "+filter.agentTypeID;
         }
-        if(route==null) return;
+        var view=ScreenCamera();
+        if(route==null || !view) return;
         for(int i=1;i<route.Length;i++) {
-            var a=Camera.main.WorldToScreenPoint(route[i-1]);
-            var b=Camera.main.WorldToScreenPoint(route[i]);
+            var a=view.WorldToScreenPoint(route[i-1]+Vector3.up*0.3f);
+            var b=view.WorldToScreenPoint(route[i]+Vector3.up*0.3f);
             if(a.z>0 && b.z>0) SchummelPartie.render.Render.DrawLine(new Vector2(a.x,Screen.height-a.y),new Vector2(b.x,Screen.height-b.y),Color.cyan,3f);
         }
     }
 
-    GUIStyle panelTitle, panelHint, panelToggle, panelButton;
+    // Minigame cameras are not always tagged MainCamera: fall back to the active camera that renders to the screen.
+    static Camera ScreenCamera() {
+        var main=Camera.main;
+        if(main && main.isActiveAndEnabled) return main;
+        Camera best=null;
+        foreach(var c in Camera.allCameras)
+            if(c.isActiveAndEnabled && c.targetTexture==null && !c.orthographic && (!best || c.depth>best.depth)) best=c;
+        return best;
+    }
+
+    GUIStyle panelTitle, panelTitleSmall, panelHint, panelToggle, panelButton;
 
     void PreparePanelStyles() {
+        PrepareFeedbackStyles();
         if(panelTitle!=null) return;
         panelTitle=new GUIStyle(GUI.skin.label) {fontSize=23,fontStyle=FontStyle.Bold};
         panelTitle.normal.textColor=new Color(0.75f,0.94f,1f);
+        panelTitleSmall=new GUIStyle(GUI.skin.label) {fontSize=15,fontStyle=FontStyle.Bold,wordWrap=true};
+        panelTitleSmall.normal.textColor=new Color(0.75f,0.94f,1f);
         panelHint=new GUIStyle(GUI.skin.label) {fontSize=13,wordWrap=true};
         panelHint.normal.textColor=new Color(0.80f,0.87f,0.93f);
-        panelToggle=new GUIStyle(GUI.skin.toggle) {fontSize=15,stretchWidth=true};
+        panelToggle=new GUIStyle(GUI.skin.toggle) {fontSize=15,stretchWidth=true,wordWrap=true};
         panelButton=new GUIStyle(GUI.skin.button) {fontSize=15,fontStyle=FontStyle.Bold,fixedHeight=36};
+    }
+
+    static readonly string[] Tabs={"Board","Items","Minigame","Practice","Cosmetics","Settings"};
+
+    void DrawMinigame() {
+        var game=GameManager.Minigame;
+        bool host=ZP.Net.NetSystem.IsServer;
+        GUILayout.Label(game ? "Active minigame: "+(GameManager.CurrentMinigameDef?MinigameName(GameManager.CurrentMinigameDef):game.GetType().Name) : "No minigame running. Switches below apply when one starts.",panelHint);
+        string endBlocked=!game ? "No minigame running" : !host ? "Host only" : !game.Playable ? "Wait for the round to start" : null;
+        if(Act("End minigame",endBlocked)) {
+            var round=game;
+            round.EndRound(1f,1f,true);
+            Confirm("Ending the minigame...",()=>!round || !round.Playable,"Minigame ended","The minigame did not end",6f);
+        }
+        if(game is HorseFighterController) {
+            horseProtection=GUILayout.Toggle(horseProtection,"God Mode (local player)",panelToggle);
+            if(!host) Reason("God Mode works only when you host");
+            else GUILayout.Label("Hits blocked this session: "+horseBlocked,panelHint);
+        }
+        if(game is TanksController) {
+            tankAim=GUILayout.Toggle(tankAim,"Aim shots at visible opponents",panelToggle);
+            if(!host) Reason("Aim assist works only when you host");
+            else GUILayout.Label("Shots aimed this session: "+tankAimed,panelHint);
+        }
+        if(game is WinterMazeController) {
+            winterRoute=GUILayout.Toggle(winterRoute,"Show route to nearest reachable key",panelToggle);
+            GUILayout.Label(route!=null ? "Route shown: "+routeLength.ToString("0")+" m to the nearest key" : "No reachable key found yet ("+routeDiagnostic+")",panelHint);
+        }
+        foreach(var module in ModuleManager.Modules) {
+            if(module is ModuleGUI || module is ModuleDebug) continue;
+            if(module is Minigame && (!game || !module.GetType().BaseType.GetGenericArguments()[0].IsInstanceOfType(game))) continue;
+            GUILayout.Space(4);
+            bool enabled=GUILayout.Toggle(module.Enabled,module.Name,panelToggle);
+            if(enabled!=module.Enabled) module.Toggle();
+            if(module is ModuleSpeed) Reason("Speed override changes movement for every minigame and can feel slippery.");
+            if(enabled) foreach(var setting in SchummelPartie.setting.SettingManager.Get(module.Name)) {
+                if(!(setting is SchummelPartie.setting.settings.SettingSwitch) || setting.Name=="Enabled") continue;
+                bool active=(bool)setting.GetValue();
+                bool next=GUILayout.Toggle(active,"    "+setting.Name);
+                if(next!=active) setting.SetValue(next);
+            }
+        }
+        if(GUILayout.Button("Show / hide detailed minigame settings") && ModuleGUI.Instance!=null) ModuleGUI.Instance.Toggle();
+        GUILayout.Space(10);
+        DrawSupportList();
     }
 
     void DrawPanel() {
         PreparePanelStyles();
         if(GUI.Button(new Rect(Screen.width-228,54,210,38), panelOpen ? "Close Mod Controls" : "Open Mod Controls",panelButton)) panelOpen=!panelOpen;
         if(!panelOpen) return;
-        var bounds=new Rect(Screen.width-452,99,434,Mathf.Min(610,Screen.height-108));
+        var bounds=new Rect(Screen.width-502,99,484,Mathf.Min(700,Screen.height-108));
         Color originalColor=GUI.color;
         GUI.color=new Color(0.055f,0.085f,0.125f,0.97f);
         GUI.DrawTexture(bounds,Texture2D.whiteTexture);
@@ -292,48 +446,41 @@ public class PartyCameraFix : MelonMod {
         GUI.DrawTexture(new Rect(bounds.x,bounds.y,bounds.width,3),Texture2D.whiteTexture);
         GUI.color=originalColor;
         GUILayout.BeginArea(new Rect(bounds.x+14,bounds.y+12,bounds.width-28,bounds.height-24));
+        GUILayout.BeginHorizontal();
         GUILayout.Label("SchummelPartie",panelTitle);
-        int nextTab=GUILayout.Toolbar(tab,new[]{"Board","Minigame","Cosmetics"},GUILayout.Height(32));
+        GUILayout.FlexibleSpace();
+        if(state!=null) GUILayout.Label("Preset: "+(string.IsNullOrEmpty(state.SelectedPreset)?"none":state.SelectedPreset),panelHint);
+        GUILayout.EndHorizontal();
+        int nextTab=GUILayout.SelectionGrid(tab,Tabs,3,GUILayout.Height(60));
         if(nextTab!=tab) {tab=nextTab;scroll=Vector2.zero;}
-        GUILayout.Space(10);
+        DrawStatusLine();
+        GUILayout.Space(6);
         scroll=GUILayout.BeginScrollView(scroll);
-        if(tab==0) {
-            DrawBoard();
-            if(GUILayout.Button("Open / close original settings") && ModuleGUI.Instance!=null) ModuleGUI.Instance.Toggle();
-        } else if(tab==1) {
-            var game=GameManager.Minigame;
-            GUILayout.Label(game ? "Active minigame controls" : "Start a minigame to see its controls.",panelHint);
-            if(game is HorseFighterController || game is TanksController || game is WinterMazeController) GUILayout.Label("These assists start enabled. Use the switch to turn one off.",panelHint);
-            if(game && game.Playable && ZP.Net.NetSystem.IsServer && GUILayout.Button("End minigame")) game.EndRound(1f,1f,true);
-            if(game is HorseFighterController && ZP.Net.NetSystem.IsServer) horseProtection=GUILayout.Toggle(horseProtection,"God Mode (local player)",panelToggle);
-            if(game is TanksController && ZP.Net.NetSystem.IsServer) tankAim=GUILayout.Toggle(tankAim,"Aim shots at visible opponents",panelToggle);
-            if(game is WinterMazeController) winterRoute=GUILayout.Toggle(winterRoute,"Show route to nearest reachable key",panelToggle);
-            foreach(var module in ModuleManager.Modules) {
-                if(module is ModuleGUI || module is ModuleDebug) continue;
-                if(module is Minigame && (!game || !module.GetType().BaseType.GetGenericArguments()[0].IsInstanceOfType(game))) continue;
-                GUILayout.Space(4);
-                bool enabled=GUILayout.Toggle(module.Enabled,module.Name,panelToggle);
-                if(enabled!=module.Enabled) module.Toggle();
-                if(enabled) foreach(var setting in SchummelPartie.setting.SettingManager.Get(module.Name)) {
-                    if(!(setting is SchummelPartie.setting.settings.SettingSwitch) || setting.Name=="Enabled") continue;
-                    bool active=(bool)setting.GetValue();
-                    bool next=GUILayout.Toggle(active,"    "+setting.Name);
-                    if(next!=active) setting.SetValue(next);
-                }
-            }
-            if(GUILayout.Button("Show / hide detailed minigame settings") && ModuleGUI.Instance!=null) ModuleGUI.Instance.Toggle();
-        } else {
-            GUILayout.Label("Unlock cosmetics for your local loadout.");
-            if(UnlocksManager.Instance && GUILayout.Button("Unlock all local cosmetics")) UnlockCosmetics();
+        switch(tab) {
+            case 0: DrawBoard(); break;
+            case 1: DrawItems(); break;
+            case 2: DrawMinigame(); break;
+            case 3: DrawPractice(); break;
+            case 4:
+                GUILayout.Label("Unlock cosmetics for your local loadout.",panelHint);
+                if(Act("Unlock all local cosmetics",UnlocksManager.Instance?null:"Wait for your profile to load")) UnlockCosmetics();
+                break;
+            default: DrawSettings(); break;
         }
         GUILayout.EndScrollView();
         GUILayout.EndArea();
     }
     public override void OnGUI() {
         DrawWinterRoute();
+        PreparePanelStyles();
+        if(setupOpen && state!=null) {DrawSetup(); return;}
         DrawPanel();
         ClickBoardTile();
-        if(cam || Time.unscaledTime<until)
-            GUI.Box(new Rect(10,10,460,30),cam?"FREE CAM | WASD move | arrows look | Q/E height | Ctrl+F8 exit":status);
+        if(cam || (!panelOpen && Time.unscaledTime<until)) {
+            Color old=GUI.contentColor;
+            if(!cam) GUI.contentColor=statusKind==Feedback.Success ? SuccessColor : statusKind==Feedback.Error ? ErrorColor : InfoColor;
+            GUI.Box(new Rect(10,10,520,30),cam?"FREE CAM | WASD move | arrows look | Q/E height | Ctrl+F8 exit":status);
+            GUI.contentColor=old;
+        }
     }
 }
