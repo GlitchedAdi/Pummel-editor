@@ -54,6 +54,9 @@ public partial class PartyCameraFix {
         if(!board || !board.IsInitialized) return "Start a board match first";
         if(!ZP.Net.NetSystem.IsServer) return "Host only";
         if(!recipient) return "Select a recipient";
+        // Changing an inventory that is open or in use (or mid-move) can leave that player's turn stuck.
+        string busy=BusyReason(recipient);
+        if(busy!=null) return "Wait: "+busy;
         return null;
     }
 

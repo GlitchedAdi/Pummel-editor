@@ -142,7 +142,8 @@ public partial class PartyCameraFix : MelonMod {
         if(player.GamePlayer.IsAI) return "Bot's turn ("+player.GamePlayer.Name+"). Wait for your turn";
         if(!player.IsOwner) return player.GamePlayer.Name+"'s turn. Wait for your turn";
         if(!player.IsRollingDice) return "Wait for your dice";
-        return null;
+        // IsRollingDice stays true while the map is open; rolling then left the turn stuck.
+        return BusyReason(player) ?? BoardBusyReason(GameManager.Board);
     }
 
     void DrawBoard() {
@@ -191,7 +192,8 @@ public partial class PartyCameraFix : MelonMod {
         GUILayout.EndHorizontal();
         GUI.enabled=wasEnabled;
         if(!host) Reason("Game speed and keys: Host only");
-        string teleportBlocked=hostBlocked ?? (!player ? "Waiting for a turn" : null);
+        // While a tile is being picked the button cancels, so leave it clickable.
+        string teleportBlocked=hostBlocked ?? (!player ? "Waiting for a turn" : boardAction==1 ? null : BusyReason(player) ?? BoardBusyReason(board));
         if(Act(boardAction==1?"Click a board tile... (click to cancel)":"Teleport current player",teleportBlocked)) ToggleBoardAction(1,"Click a board tile to teleport "+(player?player.GamePlayer.Name:"the current player"));
         string keyBlocked=hostBlocked ?? (!GameManager.KeyController ? "This board has no key controller" : null);
         if(Act(boardAction==2?"Click a board tile... (click to cancel)":"Spawn a key on a tile",keyBlocked)) ToggleBoardAction(2,"Click a board tile to spawn a key");
@@ -209,6 +211,8 @@ public partial class PartyCameraFix : MelonMod {
 
     // Queue ActionHitDice through the board controller. Calling BoardPlayer.HitDice directly leaves the turn stuck.
     void QueueDice(GameBoardController board,BoardPlayer player,int value) {
+        string blocked=DiceBlocker(player);
+        if(blocked!=null) {Note("Dice not rolled: "+blocked,Feedback.Error); return;}
         int sequence=diceSequence;
         board.QueueAction(new ActionHitDice(player.GamePlayer.GlobalID,(byte)value));
         player.IsRollingDice=false;
@@ -221,12 +225,15 @@ public partial class PartyCameraFix : MelonMod {
 
     void KeysForEveryone(GameBoardController board,int amount) {
         var before=new System.Collections.Generic.Dictionary<BoardPlayer,int>();
+        var skipped=new System.Collections.Generic.List<string>();
         foreach(var p in board.BoardPlayers) {
             if(!p || (amount<0 && p.Gold<=0)) continue;
+            if(BusyReason(p)!=null) {if(p.GamePlayer!=null) skipped.Add(p.GamePlayer.Name); continue;}
             before[p]=p.Gold;
             if(amount>0) p.GiveGold(amount,true); else p.RemoveGold(-amount,false,false);
         }
-        if(before.Count==0) {Note("Nobody had a key to remove",Feedback.Error); return;}
+        string busy=skipped.Count>0 ? " (skipped busy: "+string.Join(", ",skipped.ToArray())+")" : "";
+        if(before.Count==0) {Note((skipped.Count>0?"Everyone is busy right now":"Nobody had a key to remove")+busy,Feedback.Error); return;}
         int count=before.Count;
         System.Func<int> confirmed=()=>{
             int ok=0;
@@ -235,7 +242,7 @@ public partial class PartyCameraFix : MelonMod {
         };
         Confirm((amount>0?"Giving 1 key to ":"Removing 1 key from ")+count+" player"+(count==1?"":"s")+"...",
             ()=>confirmed()==count,
-            (amount>0?"Gave 1 key to ":"Removed 1 key from ")+count+" player"+(count==1?"":"s"),
+            (amount>0?"Gave 1 key to ":"Removed 1 key from ")+count+" player"+(count==1?"":"s")+busy,
             "Only some key counts changed. Check the scoreboard",8f);
     }
 
@@ -261,7 +268,9 @@ public partial class PartyCameraFix : MelonMod {
     }
 
     void ApplyBoardTile(GameBoardController board,BoardNode target) {
-        if(boardAction==1 && tileRecipient && board.BoardPlayers.Contains(tileRecipient)) {
+        string unsafeMove=boardAction==1 && tileRecipient ? BusyReason(tileRecipient) ?? BoardBusyReason(board) : null;
+        if(unsafeMove!=null) Note("Teleport cancelled: "+unsafeMove+". Try again when they are waiting for input",Feedback.Error);
+        else if(boardAction==1 && tileRecipient && board.BoardPlayers.Contains(tileRecipient)) {
             var player=tileRecipient;
             board.DebugMovePlayer(player.GamePlayer.GlobalID,target.NodeID,true);
             Confirm("Teleporting "+player.GamePlayer.Name+"...",()=>player && player.CurrentNode==target,
