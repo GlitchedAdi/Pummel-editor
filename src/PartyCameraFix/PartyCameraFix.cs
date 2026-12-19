@@ -57,6 +57,7 @@ public partial class PartyCameraFix : MelonMod {
         UpdatePending();
         UpdatePractice();
         PersistIfChanged();
+        UpdateCursorHold();
         SelfTestUpdate();
         if(!unlockChecked && UnlocksManager.Instance) {
             unlockChecked=true;
@@ -419,14 +420,20 @@ public partial class PartyCameraFix : MelonMod {
             if(module is ModuleGUI || module is ModuleDebug) continue;
             if(module is Minigame && (!game || !module.GetType().BaseType.GetGenericArguments()[0].IsInstanceOfType(game))) continue;
             GUILayout.Space(4);
-            bool enabled=GUILayout.Toggle(module.Enabled,module.Name,panelToggle);
-            if(enabled!=module.Enabled) module.Toggle();
+            // Decide the sub-switches from the state before this click, so every GUI event of a frame
+            // draws the same controls; the click shows up on the next frame.
+            bool wasEnabled=module.Enabled;
+            if(GUILayout.Toggle(wasEnabled,module.Name,panelToggle)!=wasEnabled) module.Toggle();
             if(module is ModuleSpeed) Reason("Speed override changes movement for every minigame and can feel slippery.");
-            if(enabled) foreach(var setting in SchummelPartie.setting.SettingManager.Get(module.Name)) {
-                if(!(setting is SchummelPartie.setting.settings.SettingSwitch) || setting.Name=="Enabled") continue;
+            if(wasEnabled) foreach(var setting in SchummelPartie.setting.SettingManager.Get(module.Name)) {
+                var toggle=setting as SchummelPartie.setting.settings.SettingSwitch;
+                if(toggle==null || setting.Name=="Enabled") continue;
                 bool active=(bool)setting.GetValue();
-                bool next=GUILayout.Toggle(active,"    "+setting.Name);
-                if(next!=active) setting.SetValue(next);
+                bool next=GUILayout.Toggle(active,"    "+setting.Name,panelToggle);
+                if(next==active) continue;
+                setting.SetValue(next);
+                // Keep the original SchummelPartie window's tick in step.
+                if(toggle.toggle!=null) toggle.toggle.Value=next;
             }
         }
         if(GUILayout.Button("Show / hide detailed minigame settings") && ModuleGUI.Instance!=null) ModuleGUI.Instance.Toggle();
@@ -437,7 +444,10 @@ public partial class PartyCameraFix : MelonMod {
     void DrawPanel() {
         PreparePanelStyles();
         if(GUI.Button(new Rect(Screen.width-228,54,210,38), panelOpen ? "Close Mod Controls" : "Open Mod Controls",panelButton)) panelOpen=!panelOpen;
-        if(!panelOpen) return;
+        if(!panelOpen) {
+            if(CursorCapturedByGame) GUI.Label(new Rect(Screen.width-228,94,210,24),"Press Esc to free the mouse",panelHint);
+            return;
+        }
         var bounds=new Rect(Screen.width-502,99,484,Mathf.Min(700,Screen.height-108));
         Color originalColor=GUI.color;
         GUI.color=new Color(0.055f,0.085f,0.125f,0.97f);
@@ -454,6 +464,7 @@ public partial class PartyCameraFix : MelonMod {
         int nextTab=GUILayout.SelectionGrid(tab,Tabs,3,GUILayout.Height(60));
         if(nextTab!=tab) {tab=nextTab;scroll=Vector2.zero;}
         DrawStatusLine();
+        if(CursorReleasedForMenu) GUILayout.Label("Mouse freed for this menu. Close Mod Controls to aim and look around again.",panelHint);
         GUILayout.Space(6);
         scroll=GUILayout.BeginScrollView(scroll);
         switch(tab) {
